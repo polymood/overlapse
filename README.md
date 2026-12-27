@@ -1,20 +1,18 @@
-<p align="center"><img src="docs/images/logo.svg" width="112" alt=""></p>
-<h1 align="center">Overlapse</h1>
-<p align="center">Stitch overlapping photos into one picture, with a window to check and correct every step.</p>
+<img src="docs/images/logo.svg" width="80" alt="">
 
-![A rough stitch of twelve photos in the window](docs/images/window-photos.png)
+# Overlapse
 
-Overlapse handles two kinds of subject and works out by itself which one it has:
+A photo stitcher. You give it a pile of overlapping photos and it puts them together.
 
-- **Flat things, camera moved along**: maps, posters, pages, paintings, circuit boards. The result is straight,
-  corrected for perspective, and can be cut out from its background.
-- **Scenery, camera turned on the spot**: panoramas up to a full circle, with a level horizon.
+It works for flat things you photographed bit by bit (a map, a page, a painting, a circuit board) and for normal
+panoramas where you stand still and turn around. You don't have to tell it which one you have, it usually figures
+that out.
 
-The heavy work runs on the graphics card through OpenCL. Without a usable card, the same code runs on the processor.
+![The window with twelve photos roughly stitched](docs/images/window-photos.png)
 
-## Install
+## Running it
 
-Needs Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). On Linux:
+You need [uv](https://docs.astral.sh/uv/). I've only run this on Linux.
 
 ```sh
 git clone https://github.com/polymood/overlapse
@@ -22,91 +20,70 @@ cd overlapse
 ./run.sh
 ```
 
-The first start sets up its own Python environment. It has only been tested on Linux.
-
-## Use
+The first run takes a while because it downloads the Python packages. After that you can drop photos into the window, or
+pass them on the command line:
 
 ```sh
-./run.sh                          # open the window
-./run.sh photos/                  # open it with photos: a folder, a ZIP or files
-./run.sh work.overlapse           # open a saved project
-./run.sh photos/ --export out/    # no window: automatic settings, straight to files
+./run.sh photos/
+./run.sh photos/ --export out/    # skips the window and just writes the files
 ```
+
+It uses OpenCL, so pretty much any graphics card will do. If you don't have one it runs on the CPU, slowly.
 
 ## Examples
 
-The subjects below are drawn and then "photographed" by [`tests/samples.py`](tests/samples.py), with tilted cameras,
-uneven light and noise. Make the photos yourself with `.venv/bin/python tests/samples.py samples/`.
+These photos are fake: a script draws a picture, then cuts it into crooked, noisy, unevenly lit shots. To get the same
+ones, run `.venv/bin/python tests/samples.py samples/`.
 
-### A map, larger than one photo
+A map in twelve photos, some of them sideways:
 
-Twelve photos, four of them stored on their side. `./run.sh samples/map`
+![Photos of the map](docs/images/map-photos.jpg)
+![The stitched map](docs/images/map-result.jpg)
 
-| Photos | Result |
-|---|---|
-| ![Twelve photos of parts of a town map](docs/images/map-photos.jpg) | ![The whole map](docs/images/map-result.jpg) |
+A page lying on a table. It finds the edges of the paper and drops the table:
 
-### A page on a table
+![Photos of the page](docs/images/page-photos.jpg)
 
-The four edges are found, the table is removed and the page comes out straight. `./run.sh samples/page`, with the colour
-step set to *As photographed*.
+<img src="docs/images/page-result.jpg" width="500" alt="The stitched page">
 
-| Photos | Result |
-|---|---|
-| ![Twelve tilted photos of a page on a wooden table](docs/images/page-photos.jpg) | ![The straight page without the table](docs/images/page-result.jpg) |
+A 360° panorama from fifteen photos:
 
-### A full circle of scenery
+![Photos of the hills](docs/images/panorama-photos.jpg)
+![The stitched panorama](docs/images/panorama-result.jpg)
 
-Fifteen photos, turning on the spot. `./run.sh samples/panorama`
+## Using the window
 
-![Fifteen photos of hills](docs/images/panorama-photos.jpg)
+The steps are listed on the left and you go through them from top to bottom. Often you can just click through to the
+export.
 
-![The full panorama](docs/images/panorama-result.jpg)
+When something is off, it's usually two photos that were joined in the wrong place. Go to *Joins*, pick the pair, and
+either try the next match or drag the photo roughly where it belongs. It snaps to the details it recognises.
 
-### Choosing where the seams run
+*Outline* is for cropping, straightening, or cutting an object out of its background. In *Cut-outs* you can click
+holes to make them transparent, and see where one photo ends and the next begins. If a seam runs through something
+important, draw a box around it and that part will be taken from a single photo:
 
-Seams avoid places where photos differ. *Show seams* draws them; box a part and it comes whole from one photo.
+![Seams drawn over the map](docs/images/window-seams.png)
 
-![Seams drawn over the map, with one boxed part](docs/images/window-seams.png)
+Colour changes show up right away. You can export a JPG on a plain background, a transparent PNG, or both.
 
-## The steps
+## Taking photos that stitch well
 
-1. **Photos**: add, turn or remove photos. A rough stitch appears by itself. The background is tinted; click it if the
-   tint is wrong.
-2. **Joins**: check how neighbouring photos fit. Try other matches, or drag a photo and let it snap into place.
-3. **Outline**: find the object's straight edges, cut out its own shape, or crop. Turn and straighten the result. Something
-   flat mounted on top can be boxed as a *raised area*, to be placed at its own height.
-4. **Cut-outs**: click holes to remove them, and box parts that no seam may cross.
-5. **Colour**: white balance, glare, evenness and the usual sliders, live.
-6. **Export**: full size and a smaller copy, on a plain colour (JPG) or transparent (PNG).
+Overlap them by about half for flat things, a third is enough for panoramas. Don't zoom between shots. For flat things,
+point the camera straight down and stay at roughly the same height. Leave the file names alone, since the order you took
+them in is used as a hint.
 
-Drag to pan, use the wheel to zoom, `F` to fit, `1` for actual pixels, `Ctrl+[` and `Ctrl+]` to turn.
+## Things that don't work well
 
-## Taking the photos
+- Walking or flying through a scene. The photos have to share one flat surface or one standing point.
+- Walls of identical tiles and similar patterns. It can end up one tile off, or several.
+- White paper with the automatic colours, which leaves grey smudges. Set the colour step to *As photographed*, like I
+  did for the page above.
 
-- **Flat things**: straight down, same distance, about half overlap.
-- **Scenery**: turn on the spot, a third to a half overlap.
-- Do not zoom in between, and keep the camera's file names: the shooting order helps with patterns that repeat.
+## The code
 
-## Limits
+[`project.py`](overlapse/project.py) runs the whole thing from photos to files, so start there. Finding out where the
+photos go is in [`alignment/`](overlapse/alignment), drawing the result is in [`rendering/`](overlapse/rendering), and
+the window is in [`ui/`](overlapse/ui).
 
-- One flat surface or one viewpoint. Walking or flying through a scene with real depth needs 3D reconstruction instead.
-- Identical repeating parts, such as a wall of the same tiles, can lock on one repeat too far. Check the *Joins* step.
-- *Remove glare* suits dark objects. On white paper it leaves grey patches; choose *As photographed* there.
-- Panoramas are unrolled on a cylinder, so things far above or below the horizon get stretched.
-- Joins are not saved in a project, only the finished camera positions and the joins you set by hand.
-
-## How it works
-
-| Where | What |
-|---|---|
-| [`alignment/`](overlapse/alignment) | details in each photo, matching, choosing a layout, solving the cameras |
-| [`draft.py`](overlapse/draft.py), [`outline.py`](overlapse/outline.py), [`edges.py`](overlapse/edges.py) | quick picture of the layout, and finding where the result ends |
-| [`rendering/`](overlapse/rendering) | which photo shows what, matching light, seams, colour, cut-outs |
-| [`kernels.cl`](overlapse/kernels.cl), [`gpu.py`](overlapse/gpu.py) | the code that runs on the graphics card |
-| [`project.py`](overlapse/project.py) | the whole job without a window; start reading here |
-| [`ui/`](overlapse/ui) | the window, with one file per step |
-
-## Licence
-
-[MIT](LICENSE)
+MIT licence.
