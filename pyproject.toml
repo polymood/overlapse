@@ -1,0 +1,29 @@
+[project]
+name = "overlapse"
+version = "0.1.0"
+description = "Stitch overlapping photos into one picture: flat things and panoramas"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2",
+  "scipy>=1.13",
+  "opencv-python-headless>=4.10",
+  "pyopencl[pocl]>=2024.2",
+  "pyside6-essentials>=6.7",
+]
+
+[project.scripts]
+overlapse = "overlapse.__main__:main"
+
+[dependency-groups]
+dev = ["pytest", "pyflakes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
