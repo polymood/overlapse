@@ -4,14 +4,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QFileDialog, QListWidget, QListWidgetItem, QMessageBox
 
 from ...photos import PICTURE_TYPES, find_photos
-from ..canvas import to_qimage
+from ..capture import CaptureDialog
 from ..job import Cancelled, Job
 from ..style import DARK_RGB
-from ..widgets import Slider, StepPanel, button, choice, label, list_box, silenced, size_text
+from ..widgets import Slider, StepPanel, button, choice, label, list_box, picture_icon, silenced, size_text
 
 KINDS = {"auto": "Work out what it is",
          "flat": "Flat thing, camera moved along",
@@ -28,6 +27,8 @@ class PhotosStep(StepPanel):
         self.rough_job = None
 
         self.add_row(button("Add photos…", self.choose_photos), button("Add folder…", self.choose_folder))
+        self.add(button("Capture from camera…", self.capture, tip="Take the photos with a USB camera, microscope or "
+                                                                  "HDMI capture card"))
         self.photo_list = self.add(list_box("Photos", self.show_selected))
         self.photo_list.setIconSize(QSize(84, 63))
         self.photo_list.setSelectionMode(QListWidget.ExtendedSelection)
@@ -35,7 +36,9 @@ class PhotosStep(StepPanel):
         self.photo_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.add_row(button("Rotate left", lambda: self.window_.rotate(-1), tip="Selected photos, or all of them (Ctrl+[)"),
                      button("Rotate right", lambda: self.window_.rotate(1), tip="Selected photos, or all of them (Ctrl+])"))
-        self.add(button("Remove selected", self.remove_selected))
+        self.add_row(button("Remove selected", self.remove_selected),
+                     button("Merge focus", self.merge_focus, tip="Select shots of one spot that are sharp in different "
+                                                                 "places. They become one that is sharp all over."))
         self.kind = self.add(choice("What was photographed", list(KINDS.values()), self._kind_chosen))
 
         self.add(label("Background", "heading"),
@@ -61,30 +64,52 @@ class PhotosStep(StepPanel):
         if folder:
             self.add_paths([folder])
 
+    def capture(self):
+        dialog = CaptureDialog(self.window_)
+        dialog.exec()
+        dialog.deleteLater()
+
     def add_paths(self, paths):
+        """Returns whether it went ahead."""
         if not self.window_.may_start_over("Adding photos"):
-            return
+            return False
         project, source = self.project, Path(paths[0])
         folder = source if source.is_dir() else source.parent
+        same_folder = folder in {Path(path).parent for path in project.paths}
 
         def load(report):
             everything = project.paths + [str(path) for path in find_photos(paths)]
             project.load(sorted(everything, key=lambda path: Path(path).name), report)
-            project.export_options.name = folder.name or "stitched"
-            project.export_options.folder = str(folder.parent / "overlapse-output")
+            if not same_folder:                 # otherwise keep the name and folder, which may have been changed
+                project.export_options.name = folder.name or "stitched"
+                project.export_options.folder = str(folder.parent / "overlapse-output")
 
         self.window_.step = 0
         self.window_.run(load, self._loaded, "Reading photos")
+        return True
 
     def remove_selected(self):
         selected = set(self.selected_photos())
         if not selected or not self.window_.may_start_over("Removing photos"):
             return
         left = [path for number, path in enumerate(self.project.paths) if number not in selected]
-        if len(left) < 2:
-            QMessageBox.information(self, "Overlapse", "At least two photos have to stay.")
+        if not left:
+            QMessageBox.information(self, "Overlapse", "One photo has to stay. File, New project starts from scratch.")
             return
         self.window_.run(lambda report: self.project.load(left, report), self._loaded, "Reading photos")
+
+    def merge_focus(self):
+        numbers = self.selected_photos()
+        if len(numbers) < 2:
+            self.window_.set_status("Select two or more shots of the same spot first (Ctrl or Shift and click).")
+        elif self.window_.may_start_over("Merging photos"):
+            self.window_.run(lambda report: self.project.merge_focus(numbers, report), self._loaded, "Merging")
+
+    def forget(self):
+        """The project was replaced by an empty one."""
+        self.stop_rough_stitch()
+        self.rough = None
+        self.photo_list.setCurrentRow(0)
 
     def _loaded(self, _=None):
         self.photo_list.setCurrentRow(0)
@@ -115,7 +140,7 @@ class PhotosStep(StepPanel):
         self._background_changed()
 
     def picture_clicked(self, x, y):
-        self.project.add_background_at(self.photo_list.currentRow() - 1, x, y)
+        self.project.add_background_at(max(self.photo_list.currentRow() - 1, 0), x, y)
         self._background_changed()
 
     def _tolerance_changed(self, value):
@@ -190,17 +215,14 @@ class PhotosStep(StepPanel):
             self.photo_list.setCurrentRow(min(row, len(project.frames)))
             self.kind.setCurrentIndex(list(KINDS).index(project.kind))
         self.tolerance.set_value(project.background_tolerance)
-        self.align_button.setEnabled(len(project.frames) > 1)
+        self.align_button.setEnabled(bool(project.frames))
+        self.align_button.setText("Use this photo" if len(project.frames) == 1 else "Align photos")
         self.show_selected()
 
     @staticmethod
     def _list_item(number, frame):
-        photo, (height, width) = frame.photo, frame.image.shape[:2]
-        thumbnail = cv2.resize(frame.image, (168, max(1, 168 * height // width)), interpolation=cv2.INTER_AREA)
-        pixmap, icon = QPixmap.fromImage(to_qimage(thumbnail[..., ::-1])), QIcon()
-        for mode in (QIcon.Normal, QIcon.Selected):         # same picture when selected, not tinted
-            icon.addPixmap(pixmap, mode)
-        item = QListWidgetItem(icon, f"{number + 1}   {Path(photo.path).name}")
+        photo = frame.photo
+        item = QListWidgetItem(picture_icon(frame.image), f"{number + 1}   {Path(photo.path).name}")
         lens = f"{photo.focal_35mm:.0f} mm equivalent" if photo.focal_35mm else "lens unknown"
         item.setToolTip(f"{photo.width} x {photo.height}, {lens}")
         return item
@@ -209,6 +231,8 @@ class PhotosStep(StepPanel):
         number = self.photo_list.currentRow() - 1
         if not self.project.frames or number >= len(self.project.frames):
             return
+        if len(self.project.frames) == 1:
+            number = 0
         self.background_tool.setEnabled(number >= 0)
         if number >= 0:
             self._show_photo(number, keep_view)

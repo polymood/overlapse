@@ -1,9 +1,13 @@
 """Small building blocks shared by the panels."""
 from contextlib import contextmanager
 
+import cv2
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
+
+from .canvas import to_qimage
 
 
 @contextmanager
@@ -56,6 +60,16 @@ def list_box(name, row_changed=None):
     if row_changed:
         widget.currentRowChanged.connect(lambda _: row_changed())
     return widget
+
+
+def picture_icon(image):
+    """List icon of a BGR picture."""
+    height, width = image.shape[:2]
+    thumbnail = cv2.resize(image, (168, max(1, 168 * height // width)), interpolation=cv2.INTER_AREA)
+    pixmap, icon = QPixmap.fromImage(to_qimage(thumbnail[..., ::-1])), QIcon()
+    for mode in (QIcon.Normal, QIcon.Selected):         # same picture when selected, not tinted
+        icon.addPixmap(pixmap, mode)
+    return icon
 
 
 def number_box(name, low, high, step, suffix, changed):
@@ -152,6 +166,9 @@ class StepPanel(QScrollArea):
     def box_drawn(self, corners):
         """A box drawn with a "box" tool: (4, 2) picture pixels."""
 
+    def shape_drawn(self, points):
+        """A polygon or a line drawn by hand: (n, 2) picture pixels."""
+
     def corner_moved(self, number, x, y):
         """A corner handle was dropped."""
 
@@ -181,7 +198,7 @@ class StepPanel(QScrollArea):
         self.column.addStretch()
 
     def tool_button(self, text, mode, axes=None, tip="", started=None):
-        """Button that switches a drawing tool on and off. axes: function giving the directions boxes are aligned to."""
+        """Button that switches a drawing tool on and off. mode: name, or function giving it. axes: function giving the directions boxes are aligned to."""
         widget = button(text, tip=tip)
         widget.setObjectName("tool")
         widget.setCheckable(True)
@@ -191,7 +208,7 @@ class StepPanel(QScrollArea):
                 self.window_.switch_off_tools(except_for=widget)
                 if started:
                     started()
-            self.canvas.set_mode(mode if on else "look", axes() if on and axes else None)
+            self.canvas.set_mode((mode() if callable(mode) else mode) if on else "look", axes() if on and axes else None)
 
         widget.toggled.connect(toggled)
         self.window_.tool_buttons.append(widget)

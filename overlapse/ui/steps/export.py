@@ -2,9 +2,11 @@
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QCheckBox, QColorDialog, QFileDialog, QLineEdit, QMessageBox, QSpinBox
 
+from ..canvas import to_qimage
+from ..settings import remember_export
 from ..style import DARK
 from ..widgets import StepPanel, button, label, number_box, silenced, size_text
 
@@ -37,7 +39,12 @@ class ExportStep(StepPanel):
         self.add_stretch()
         self.file_info = self.add(label(""))
         self.export_button = self.add(button("Export", self.export, primary=True))
-        self.open_button = self.add(button("Open folder", self.open_folder))
+        self.open_button = button("Open folder", self.open_folder)
+        self.add_row(self.open_button, button("Copy picture", self.copy, tip="Full size, to paste into another program"))
+        self.add(label("What next", "heading"))
+        self.add(button("Continue with this project", lambda: self.window_.go(0),
+                        tip="Back to the photos, to add or capture more"))
+        self.add(button("New project", self.window_.new_project, tip="Start again with an empty window (Ctrl+N)"))
 
     def _text_field(self, name, option):
         field = QLineEdit()
@@ -70,6 +77,7 @@ class ExportStep(StepPanel):
 
     def _set(self, option, value):
         setattr(self.options, option, value)
+        remember_export(self.options)
         self.window_.mark_changed()
         self._show_files()
         self._show_backdrop()
@@ -114,6 +122,12 @@ class ExportStep(StepPanel):
             self.window_.refresh()
             self.window_.set_status(f"Saved {len(paths)} files in {self.options.folder}")
         self.window_.run(self.project.export, done, "Exporting")
+
+    def copy(self):
+        def done(image):
+            QGuiApplication.clipboard().setImage(to_qimage(image))
+            self.window_.set_status("Copied. Paste it into another program.")
+        self.window_.run(self.project.render, done, "Rendering full size")
 
     def _may_replace(self, names):
         question = "Replace these files?\n\n" + "\n".join(names)

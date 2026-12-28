@@ -59,9 +59,8 @@ class OutlineStep(StepPanel):
         self.everything_button.setVisible(mode == "crop")
         self.angle.setEnabled(mode != "edges")
         if not keep_view:
-            self.angle.set_value(0.0)
-            self.straightened = 0.0
-        self.raised_tool.setEnabled(not project.is_scenery)
+            self.restart_straightening()
+        self.raised_tool.setEnabled(not project.is_scenery and len(project.placed) > 1)
         self.edge_info.setText(self._edge_text(mode, outline.quality))
         self._list_raised_areas()
 
@@ -92,6 +91,10 @@ class OutlineStep(StepPanel):
             share = abs(area.height) / max(self.project.cameras.camera_distance(), 1) * 100
             direction = "closer" if area.height < 0 else "further"
             self.raised_list.addItem(f"Area {k + 1}: {share:.1f}% of camera distance {direction}")
+
+    def restart_straightening(self):
+        self.straightened = 0.0
+        self.angle.set_value(0.0)
 
     # ================================================================ changes
     def _changed(self):

@@ -69,6 +69,15 @@ def read_photo(path, shrink=1, turn=0):
     return np.ascontiguousarray(np.rot90(image, -turn)) if turn % 4 else image
 
 
+def save_picture(path, picture):
+    """Write a BGR picture as PNG, quickly rather than small."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    worked, data = cv2.imencode(".png", picture, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not worked:
+        raise OSError("The picture could not be encoded.")
+    path.write_bytes(data)
+
+
 def work_shrink(width, height):
     """Whole-number shrink that puts the long side near 2048 px, the size alignment works at."""
     longest = max(width, height)

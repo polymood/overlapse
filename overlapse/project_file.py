@@ -13,6 +13,7 @@ from .draft import make_draft
 from .export import ExportOptions
 from .outline import Outline
 from .progress import silent
+from .rendering.cutouts import Cut
 from .rendering.tone import Tone
 
 EXTENSION = ".overlapse"
@@ -23,11 +24,13 @@ PLAIN_FIELDS = ("paths", "turns", "kind", "background", "background_tolerance", 
 
 def save_project(project, path):
     data = {name: getattr(project, name) for name in PLAIN_FIELDS}
-    data.update(version=VERSION, tone=asdict(project.tone), export_options=asdict(project.export_options), cameras=None)
+    data.update(version=VERSION, tone=asdict(project.tone), export_options=asdict(project.export_options), cameras=None,
+                cuts=[asdict(cut) for cut in project.cuts])
     if project.is_aligned:
         data.update(cameras={"panorama": project.is_scenery, **_to_plain(project.cameras)},
                     placed=[int(i) for i in project.placed],
-                    outline=_to_plain(project.outline), raised=[_to_plain(area) for area in project.raised])
+                    outline=_to_plain(project.outline),
+                    marks_outline=_to_plain(project.marks_outline), raised=[_to_plain(area) for area in project.raised])
     unfinished = Path(f"{path}.part")
     unfinished.write_text(json.dumps(data))
     os.replace(unfinished, path)
@@ -62,6 +65,9 @@ def open_project(project, path, report=silent):
         for frame in frames:
             frame.mask = subject_mask(frame.image, project.background, project.background_tolerance)
         project.outline = _from_plain(Outline, data["outline"])
+        project.cuts = [Cut(**cut) for cut in data.get("cuts", [])]                 # not in older files
+        if data.get("marks_outline"):
+            project.marks_outline = _from_plain(Outline, data["marks_outline"])
         project.raised = [_from_plain(Outline, area) for area in data["raised"]]
         project.draft = make_draft(project.placed_frames, project.cameras)
 

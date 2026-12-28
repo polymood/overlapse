@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 from ..progress import silent
-from .cutouts import alpha_tile
+from .cutouts import alpha_tile, kept_area
 from .tiles import TileRenderer
 from .tone import colour_factors, guess_light_colour, make_tone_maps
 
@@ -39,18 +39,23 @@ class Picture:
     def full_size(self):
         return int(round(self.plan.width * self.scale)), int(round(self.plan.height * self.scale))
 
+    def area(self, cuts):
+        """(left, top, right, bottom) of the full-size result that is exported."""
+        return kept_area(cuts, *self.full_size, self.scale)
+
     # ---- drawing
-    def preview(self, tone, holes):
+    def preview(self, tone, holes, cuts=()):
         """RGBA at working size."""
         plan = self.plan
         self._update_maps(tone)
         image = self._develop(self._sums, 0, 0, plan.width, plan.height, 1.0, tone, sharpen=0.0)
-        return self._with_alpha(image, holes, 0, 0, 1.0)
+        return self._with_alpha(image, holes, 0, 0, 1.0, cuts)
 
-    def render_full(self, tone, holes, report=silent):
-        """RGBA at full size, from the original photos."""
+    def render_full(self, tone, holes, report=silent, cuts=()):
+        """RGBA at full size, from the original photos. Only the area that is left by the cuts."""
         self._update_maps(tone)
-        width, height = self.full_size
+        left, top, right, bottom = self.area(cuts)
+        width, height = right - left, bottom - top
         lying = width >= height                     # walk along the longer side, so each photo is loaded once
         tiles = [(x, y) for x in range(0, width, TILE) for y in range(0, height, TILE)]
         if not lying:
@@ -60,8 +65,8 @@ class Picture:
         image = np.empty((height, width, 4), np.uint8)
         for k, (x, y) in enumerate(tiles):
             w, h = min(TILE, width - x), min(TILE, height - y)
-            tile = self.full_tile(renderer, x, y, w, h, tone)
-            image[y:y + h, x:x + w] = self._with_alpha(tile, holes, x, y, self.scale)
+            tile = self.full_tile(renderer, left + x, top + y, w, h, tone)
+            image[y:y + h, x:x + w] = self._with_alpha(tile, holes, left + x, top + y, self.scale, cuts)
             report((k + 1) / len(tiles), "Rendering full size")
         return image
 
@@ -86,9 +91,9 @@ class Picture:
         largest = max(f.photo.width * f.photo.height * 4 for f in self.plan.frames)
         return min(needed, max(3, int(self.gpu.device.global_mem_size * .5 / largest)))
 
-    def _with_alpha(self, image, holes, x, y, scale):
+    def _with_alpha(self, image, holes, x, y, scale, cuts):
         height, width = image.shape[:2]
-        image[..., 3] = (alpha_tile(self.shape, holes, x, y, width, height, scale) * 255 + .5).astype(np.uint8)
+        image[..., 3] = (alpha_tile(self.shape, holes, x, y, width, height, scale, cuts) * 255 + .5).astype(np.uint8)
         return image
 
     # ---- colour

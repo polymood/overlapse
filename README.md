@@ -59,13 +59,30 @@ export.
 When something is off, it's usually two photos that were joined in the wrong place. Go to *Joins*, pick the pair, and
 either try the next match or drag the photo roughly where it belongs. It snaps to the details it recognises.
 
-*Outline* is for cropping, straightening, or cutting an object out of its background. In *Cut-outs* you can click
-holes to make them transparent, and see where one photo ends and the next begins. If a seam runs through something
+*Outline* is for cropping, straightening, or cutting an object out of its background. In *Cut-outs* you can cut to any
+shape: corner by corner, by hand, as a rectangle or an ellipse, to keep only that part or to take it away. Pick a shape in
+the list to drag its corners. The exported picture is only as large as what you keep. You can also click holes to make them transparent, and see where one photo ends and the next begins. If a seam runs through something
 important, draw a box around it and that part will be taken from a single photo:
 
 ![Seams drawn over the map](docs/images/window-seams.png)
 
+Ctrl+Z takes back anything since the photos were aligned. A single photo works too, for just cropping and cutting.
+
 Colour changes show up right away. You can export a JPG on a plain background, a transparent PNG, or both.
+
+## Taking the photos from the window
+
+*Capture from camera* shows a live picture from a USB camera, a USB microscope or anything behind an HDMI capture card.
+Press *Capture* (or Enter), move on to the next spot, and add everything to the project when you're done. The photos are
+kept as PNGs in `Overlapse` in your pictures folder. This part only works on Linux.
+
+A small map shows the photos so far and where the camera is now, and tells when the overlap is right. With *Capture by
+itself at good spots* you only move the subject and hold still. *Colour what is sharp* helps with turning the focus.
+
+Under a microscope there is often no single focus that gets everything sharp. Tick *Take focus stacks*, capture the same
+spot a few times while turning the focus a little each time, and press *Merge*. You get one photo that is sharp all over,
+and it gets stitched like any other. For photos you already have, select the shots of one spot in *Photos* and press
+*Merge focus*.
 
 ## Taking photos that stitch well
 

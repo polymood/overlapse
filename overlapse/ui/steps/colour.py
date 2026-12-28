@@ -83,6 +83,12 @@ class ColourStep(StepPanel):
         if self.job:
             self.job.wait()
 
+    def settle(self):
+        """Drop recolouring that has not started, and wait for what has."""
+        self.delay.stop()
+        self.changed_meanwhile = False
+        self.wait()
+
     @property
     def is_busy(self):
         return self.delay.isActive() or bool(self.job and self.job.isRunning())

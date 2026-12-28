@@ -7,11 +7,13 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
+from ..rendering.cutouts import Cut
 from .style import ACCENT, DARK, GOOD
 
 LARGEST_ZOOM = 24.0
 HANDLE_REACH = 14           # screen px within which a click takes hold of a corner
 CLICK_SLACK = 5             # screen px the pointer may move during a click
+FREEHAND_STEP = 3           # screen px between the points of a line drawn by hand
 SCENE_MARGIN = 4            # room around the picture, in picture sizes, so any spot can stay under the pointer
 SHADOW = QColor(0, 0, 0, 150)
 
@@ -57,6 +59,7 @@ class PictureItem(QGraphicsItem):
 class Canvas(QGraphicsView):
     clicked = Signal(float, float)
     box_drawn = Signal(object)                  # four corners, (4, 2)
+    shape_drawn = Signal(object)                # corners of a polygon, (n, 2)
     corner_moved = Signal(int, float, float)
     dragged = Signal(float, float, bool)        # dx, dy, finished
 
@@ -75,7 +78,7 @@ class Canvas(QGraphicsView):
         self.setMouseTracking(True)
 
         self.picture = None
-        self.mode = "look"                      # look, point, box or move
+        self.mode = "look"                      # look, point, box, ellipse, polygon, freehand or move
         self.box_axes = np.eye(2)               # directions boxes are aligned to, one per row
         self.corners, self.curve = None, None
         self.frames, self.circles = [], []
@@ -84,6 +87,7 @@ class Canvas(QGraphicsView):
         self._pressed_at = self._last_pointer = None
         self._held_corner = None
         self._box = None                        # (start, end) while drawing
+        self._points = []                       # corners so far while drawing a polygon or by hand
         self._fitted = True                     # keep fitting the picture when the window changes size
         self._last_zoom = None                  # (pointer, spot under it, view transform afterwards)
 
@@ -114,6 +118,8 @@ class Canvas(QGraphicsView):
         self.viewport().update()
 
     def set_mode(self, mode, box_axes=None):
+        if mode != self.mode:
+            self._points = []
         self.mode, self._box = mode, None
         self.box_axes = np.eye(2) if box_axes is None else box_axes
         self.viewport().setCursor(self.CURSORS.get(mode, Qt.CrossCursor))
@@ -183,7 +189,9 @@ class Canvas(QGraphicsView):
         self._held_corner = None
         if event.button() == Qt.LeftButton and self.mode == "look":
             self._held_corner = self._corner_at(pointer)
-        elif event.button() == Qt.LeftButton and self.mode == "box":
+        elif event.button() == Qt.LeftButton and self.mode == "freehand":
+            self._points = [self.mapToScene(pointer)]
+        elif event.button() == Qt.LeftButton and self.mode in ("box", "ellipse"):
             self._box = self.mapToScene(pointer), self.mapToScene(pointer)
         if self.mode == "look" and self._held_corner is None:
             self.viewport().setCursor(Qt.ClosedHandCursor)
@@ -194,6 +202,9 @@ class Canvas(QGraphicsView):
             if self.mode == "look":
                 over_corner = self._corner_at(pointer) is not None
                 self.viewport().setCursor(Qt.PointingHandCursor if over_corner else Qt.OpenHandCursor)
+            elif self._points:                          # the next side of a polygon follows the pointer
+                self._last_pointer = pointer
+                self.viewport().update()
             return
         moved, self._last_pointer = pointer - self._last_pointer, pointer
         if self._held_corner is not None:
@@ -202,7 +213,13 @@ class Canvas(QGraphicsView):
             self.viewport().update()
         elif self._box:
             self._box = self._box[0], self.mapToScene(pointer)
+            if event.modifiers() & Qt.ShiftModifier:
+                self._box = self._box[0], self._with_equal_sides(*self._box)
             self.viewport().update()
+        elif self.mode == "freehand" and self._points:
+            if (pointer - self.mapFromScene(self._points[-1])).manhattanLength() >= FREEHAND_STEP:
+                self._points.append(self.mapToScene(pointer))
+                self.viewport().update()
         elif self.mode == "move" and event.buttons() & Qt.LeftButton:
             zoom = self.transform().m11()
             self.dragged.emit(moved.x() / zoom, moved.y() / zoom, False)
@@ -223,12 +240,55 @@ class Canvas(QGraphicsView):
         elif box:
             if not was_click:
                 self.box_drawn.emit(box_corners)
+        elif self.mode == "freehand" and self._points:
+            self.finish_shape()
+        elif self.mode == "polygon" and was_click and event.button() == Qt.LeftButton and self.picture:
+            start = self.mapFromScene(self._points[0]) if self._points else None
+            if len(self._points) > 2 and (pointer - start).manhattanLength() < HANDLE_REACH:
+                self.finish_shape()
+            else:
+                self._points.append(self.mapToScene(pointer))
+                self.setFocus()
+                self.viewport().update()
         elif self.mode == "move":
             self.dragged.emit(0, 0, True)
         elif self.mode == "point" and was_click and event.button() == Qt.LeftButton and self.picture:
             spot = self.mapToScene(pointer)
             if 0 <= spot.x() < self.picture.width and 0 <= spot.y() < self.picture.height:
                 self.clicked.emit(spot.x(), spot.y())
+
+    def mouseDoubleClickEvent(self, event):
+        if self.mode == "polygon":
+            self.finish_shape()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        """While drawing a polygon: Enter closes it, Backspace takes back a corner, Escape drops it."""
+        if not self._points or event.key() not in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Backspace, Qt.Key_Escape):
+            super().keyPressEvent(event)
+        elif event.key() == Qt.Key_Backspace:
+            self._points.pop()
+        elif event.key() == Qt.Key_Escape:
+            self._points = []
+        else:
+            self.finish_shape()
+        self.viewport().update()
+
+    def finish_shape(self):
+        points, self._points = np.float32([[p.x(), p.y()] for p in self._points]), []
+        if self.mode == "freehand" and len(points) > 2:         # corners that make no visible difference can go
+            points = cv2.approxPolyDP(points[:, None], .7 / self.transform().m11(), True)[:, 0]
+        if len(points) > 2:
+            self.shape_drawn.emit(points)
+        self.viewport().update()
+
+    def _with_equal_sides(self, start, end):
+        """End of a box from `start` that is as wide as high."""
+        away = np.array([end.x() - start.x(), end.y() - start.y()])
+        sides = np.linalg.solve(self.box_axes.T, away)
+        sides = np.where(sides < 0, -1, 1) * np.abs(sides).max()
+        return start + QPointF(*(sides @ self.box_axes))
 
     def _box_corners(self):
         """Clockwise from the corner nearest to the start of both axes."""
@@ -281,7 +341,12 @@ class Canvas(QGraphicsView):
             painter.setBrush(QColor(ACCENT if number else "white"))         # white marks the top left of the result
             painter.drawEllipse(QPointF(self.mapFromScene(corner)), 7, 7)
         if self._box:
-            self._draw_polygon(painter, _polygon(self._box_corners()), GOOD, dashed=True)
+            corners = self._box_corners()
+            if self.mode == "ellipse" and np.ptp(corners, 0).min() > 0:
+                corners = Cut("ellipse", True, corners).outline()
+            self._draw_polygon(painter, _polygon(corners), GOOD, dashed=True)
+        if self._points:
+            self._draw_open_shape(painter)
         painter.restore()
 
     def _draw_polygon(self, painter, points, colour, dashed=False):
@@ -291,6 +356,19 @@ class Canvas(QGraphicsView):
             painter.setPen(pen)
             painter.drawPolygon(on_screen)
         return on_screen
+
+    def _draw_open_shape(self, painter):
+        points = [QPointF(self.mapFromScene(point)) for point in self._points]
+        line = points + [QPointF(self._last_pointer)] if self.mode == "polygon" and self._last_pointer else points
+        painter.setBrush(Qt.NoBrush)
+        for pen in (QPen(SHADOW, 4), QPen(QColor(GOOD), 2)):
+            painter.setPen(pen)
+            painter.drawPolyline(QPolygonF(line))
+        if self.mode == "polygon":
+            painter.setPen(QPen(QColor(0, 0, 0, 180), 1.5))
+            for number, point in enumerate(points):
+                painter.setBrush(QColor(GOOD if number else "white"))       # clicking the white one closes the shape
+                painter.drawEllipse(point, 5, 5)
 
     def _draw_circle(self, painter, x, y, radius):
         centre, radius = QPointF(self.mapFromScene(QPointF(x, y))), radius * self.transform().m11()

@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
@@ -11,13 +11,16 @@ from ..gpu import skipped_devices
 from ..project import Project
 from ..project_file import EXTENSION, open_project, save_project
 from .canvas import Canvas
+from .history import History
 from .job import Cancelled, Job
+from .settings import recall, recall_export, recent_projects, remember, remember_project
 from .steps import ALL_STEPS
 from .style import STYLE_SHEET, use_dark_style
 from .widgets import button, label, size_text
 
 ICON = Path(__file__).parent / "logo.svg"
 PHOTOS, JOINS, OUTLINE, CUTOUTS, COLOUR, EXPORT = range(6)
+RECORD_MS = 350             # changes closer together than this, such as a moving slider, are undone together
 PROJECT_FILTER = f"Overlapse project (*{EXTENSION})"
 
 
@@ -25,11 +28,15 @@ class Window(QMainWindow):
     def __init__(self, project=None):
         super().__init__()
         self.project = project or Project()
+        recall_export(self.project.export_options)
         self.project_path = None
         self.has_changes = False
         self.job = None                 # slow step that is running
         self.step = PHOTOS
         self.tool_buttons = []          # filled by the panels
+        self.history = History()
+        self.record_soon = QTimer(self, interval=RECORD_MS, singleShot=True)
+        self.record_soon.timeout.connect(self._record)
 
         self.resize(1440, 860)
         self.setAcceptDrops(True)
@@ -39,6 +46,7 @@ class Window(QMainWindow):
         self.photos, self.joins, self.outline, _, self.colour, _ = self.panels
         self.canvas.clicked.connect(lambda *event: self._to_panel("picture_clicked", *event))
         self.canvas.box_drawn.connect(lambda corners: self._to_panel("box_drawn", corners))
+        self.canvas.shape_drawn.connect(lambda points: self._to_panel("shape_drawn", points))
         self.canvas.corner_moved.connect(lambda *event: self._to_panel("corner_moved", *event))
         self.canvas.dragged.connect(lambda *event: self._to_panel("picture_dragged", *event))
         self._make_menus()
@@ -56,15 +64,20 @@ class Window(QMainWindow):
             menu.addAction(entry)
             return entry
 
-        file_menu, view_menu = self.menuBar().addMenu("&File"), self.menuBar().addMenu("&View")
+        file_menu, edit_menu, view_menu = (self.menuBar().addMenu(name) for name in ("&File", "&Edit", "&View"))
         self.file_actions = [
+            add(file_menu, "New project", self.new_project, "Ctrl+N"),
             add(file_menu, "Add photos…", self.photos.choose_photos, "Ctrl+I"),
             add(file_menu, "Add folder…", self.photos.choose_folder, "Ctrl+Shift+I"),
+            add(file_menu, "Capture from camera…", self.photos.capture, "Ctrl+K"),
             add(file_menu, "Open project…", self.open, "Ctrl+O"),
+            self._make_recent_menu(file_menu),
             add(file_menu, "Save project", self.save, "Ctrl+S"),
             add(file_menu, "Save project as…", lambda: self.save(ask=True), "Ctrl+Shift+S")]
         file_menu.addSeparator()
         add(file_menu, "Quit", self.close, "Ctrl+Q")
+        self.undo_action = add(edit_menu, "Undo", lambda: self.step_history(-1), "Ctrl+Z")
+        self.redo_action = add(edit_menu, "Redo", lambda: self.step_history(1), "Ctrl+Shift+Z")
         add(view_menu, "Rotate left", lambda: self.rotate(-1), "Ctrl+[")
         add(view_menu, "Rotate right", lambda: self.rotate(1), "Ctrl+]")
         view_menu.addSeparator()
@@ -73,8 +86,21 @@ class Window(QMainWindow):
         add(view_menu, "Zoom in", lambda: self.canvas.zoom(1.25), "Ctrl++")
         add(view_menu, "Zoom out", lambda: self.canvas.zoom(.8), "Ctrl+-")
 
+    def _make_recent_menu(self, file_menu):
+        menu = file_menu.addMenu("Open recent")
+
+        def fill():
+            menu.clear()
+            for path in recent_projects():
+                menu.addAction(Path(path).stem).triggered.connect(lambda _=False, path=path: self.open(path))
+            if menu.isEmpty():
+                menu.addAction("Nothing yet").setEnabled(False)
+        menu.aboutToShow.connect(fill)
+        return menu.menuAction()
+
     def _lay_out(self):
-        empty = label("Drop your overlapping photos here\n\na folder, a ZIP, or the pictures themselves", "empty")
+        empty = label("Drop your overlapping photos here\n\na folder, a ZIP, or the pictures themselves\n\n\n"
+                      "or take them now with Capture from camera", "empty")
         empty.setAlignment(Qt.AlignCenter)
         self.middle = QStackedWidget()
         self.middle.addWidget(empty)
@@ -145,7 +171,10 @@ class Window(QMainWindow):
         """Show a step, first making the picture it needs."""
         if step >= CUTOUTS and self.project.picture is None:
             self.step_buttons[self.step].setChecked(True)
-            self.run(self.project.build, lambda _: self.show_step(step), "Building the picture")
+            def done(_):
+                self._record(amend=True)
+                self.show_step(step)
+            self.run(self.project.build, done, "Building the picture")
         else:
             self.show_step(step)
 
@@ -157,6 +186,8 @@ class Window(QMainWindow):
     def refresh(self):
         """Bring everything on screen up to date with the project."""
         project = self.project
+        if self.step >= CUTOUTS and project.picture is None:        # building it was cancelled or failed
+            self.step = OUTLINE
         self._enable_steps()
         self.step_buttons[self.step].setChecked(True)
         self.panel_stack.setCurrentIndex(self.step)
@@ -207,6 +238,39 @@ class Window(QMainWindow):
 
     def mark_changed(self):
         self.has_changes = True
+        self.record_soon.start()
+
+    # ================================================================ undo
+    def _record(self, amend=False):
+        self.record_soon.stop()
+        self.history.record(self.project, amend)
+        self._enable_undo()
+
+    def _enable_undo(self):
+        for action, by in ((self.undo_action, -1), (self.redo_action, 1)):
+            action.setEnabled(not self.job and self.history.can_step(by))
+
+    def step_history(self, by):
+        """by: -1 to undo, 1 to redo."""
+        if self.job:
+            return
+        self.photos.stop_rough_stitch()
+        self.colour.settle()
+        if self.record_soon.isActive():
+            self._record()
+        if not self.history.can_step(by):
+            return
+        self.history.step(self.project, by)
+        self.has_changes = True
+        self._enable_undo()
+        self._show_title()
+        self.switch_off_tools()
+        self.outline.restart_straightening()
+        if self.step >= CUTOUTS and self.project.picture is None:
+            self.go(self.step)
+        else:
+            self.panel.show_step(keep_view=True)
+        self.set_status("Undone" if by < 0 else "Done again")
 
     def may_start_over(self, action):
         """Ask before throwing away an alignment."""
@@ -223,6 +287,8 @@ class Window(QMainWindow):
             return
         self.photos.stop_rough_stitch()
         self.colour.wait()
+        if self.record_soon.isActive():
+            self._record()
         restore = self.project.snapshot()
         self._show_busy(True, what)
         job = self.job = Job(work)
@@ -260,6 +326,7 @@ class Window(QMainWindow):
         self.panel_stack.setEnabled(not busy)
         for control in self.step_buttons + self.file_actions:
             control.setEnabled(not busy)
+        self._enable_undo()
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(busy)
         self.cancel_button.setVisible(busy)
@@ -269,8 +336,21 @@ class Window(QMainWindow):
         self._enable_steps()
 
     # ================================================================ project files
+    def new_project(self):
+        """Back to the empty window, after asking whether to save."""
+        if self.job or not self.may_drop_changes():
+            return
+        self.photos.forget()
+        self.colour.wait()
+        self.project = Project(self.project.gpu)
+        recall_export(self.project.export_options)
+        self._record()
+        self.project_path, self.has_changes = None, False
+        self.set_status("")
+        self.show_step(PHOTOS)
+
     def open(self, path=None):
-        if not self._may_drop_changes():
+        if not self.may_drop_changes():
             return
         path = path or QFileDialog.getOpenFileName(self, "Open project", self.usual_folder(), PROJECT_FILTER)[0]
         if not path:
@@ -278,6 +358,7 @@ class Window(QMainWindow):
 
         def done(_):
             self.project_path, self.has_changes = path, False
+            remember_project(path)
             if self.project.is_aligned:
                 self.show_step(OUTLINE)
             else:
@@ -303,6 +384,7 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Overlapse", f"Could not save: {error}")
             return False
         self.project_path, self.has_changes = path, False
+        remember_project(path)
         self._show_title()
         self.set_status("Project saved")
         return True
@@ -311,7 +393,7 @@ class Window(QMainWindow):
         name = f"{Path(self.project_path).stem} - " if self.project_path else ""
         self.setWindowTitle(("*" if self.has_changes else "") + name + "Overlapse")
 
-    def _may_drop_changes(self):
+    def may_drop_changes(self):
         if not self.has_changes or not self.project.is_aligned:
             return True
         answer = QMessageBox.question(self, "Overlapse", "Save this project first?",
@@ -338,11 +420,12 @@ class Window(QMainWindow):
         if self.job:
             self.set_status("Still working. Cancel first, then close.")
             event.ignore()
-        elif not self._may_drop_changes():
+        elif not self.may_drop_changes():
             event.ignore()
         else:
             self.photos.stop_rough_stitch()
             self.colour.wait()
+            remember("window", bytes(self.saveGeometry().toBase64()).decode())
             event.accept()
 
 
@@ -357,6 +440,7 @@ def run_app(paths=()):
     except RuntimeError as error:               # no usable OpenCL device
         QMessageBox.critical(None, "Overlapse", str(error))
         return 1
+    window.restoreGeometry(QByteArray.fromBase64(recall("window", "").encode()))
     window.show()
     window.open_or_add(paths)
     return app.exec()

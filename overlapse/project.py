@@ -2,33 +2,51 @@
 
     load -> align -> (adjust joins, outline, raised areas) -> build -> (adjust colour, holes) -> export
 """
+import pickle
+from dataclasses import dataclass, replace
+from itertools import count
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from .alignment.background import guess_background, subject_mask, to_lab
-from .alignment.cameras import PanoramaCameras
+from .alignment.cameras import FlatCameras, PanoramaCameras
 from .alignment.features import detect_features
 from .alignment.frames import load_frames, smaller_frame
 from .alignment.layout import choose_layout
 from .alignment.matching import Join, distance, find_joins, match_along, move_point
-from .alignment.solve import SOLVER_FAILED, solve_cameras
+from .alignment.solve import SOLVER_FAILED, Solution, solve_cameras
 from .alignment.solve_flat import solve_flat
 from .draft import BACKGROUND, SUBJECT, make_draft, photo_footprints
 from .edges import crop_corners, guess_corners, snap_to_edges
 from .export import ExportOptions, planned_files, write_files
+from .focus import merge_focus
 from .gpu import default_gpu
 from .outline import Outline
-from .photos import find_photos
+from .photos import find_photos, save_picture
 from .progress import portion, silent
-from .rendering.cutouts import find_hole, find_shape
+from .rendering.cutouts import Cut, find_hole, find_shape
 from .rendering.picture import Picture
 from .rendering.plan import RenderPlan
 from .rendering.tone import Tone
 
 SHAPE_ROOM = 40             # px around the outline when the object's own shape is cut out
 DEFAULT_TRIM = 1.3
+MERGED_FOLDER = "focus merged"
+SMALLEST_CUT = 25           # square px at working size
+# What undo brings back: things the user set, and what was worked out from them
+EDITS = ("kind", "background", "background_tolerance", "background_confirmed", "mode", "trim", "outline", "raised",
+         "keep_whole", "holes", "cuts", "tone")
+WORKED_OUT = "marks_outline", "cameras", "placed", "placed_frames", "join_quality", "draft"
 MANY_REPEATS = 30           # more repeats than this per photo: a grid of identical parts
+
+
+@dataclass(eq=False)
+class EditState:
+    edits: bytes                # EDITS, pickled: a copy that later changes cannot reach, and easy to compare
+    worked_out: tuple           # WORKED_OUT, which are replaced and never changed
+    picture: object
 
 
 class Project:
@@ -53,6 +71,7 @@ class Project:
         self.tone, self.export_options = Tone(), ExportOptions()
 
     def _forget_alignment(self):
+        self.alignment = object()           # another one with every alignment, for telling them apart
         self.joins, self.joins_in_use, self.join_quality = [], [], {}
         self.placed, self.placed_frames, self.cameras = [], [], None
         self.draft = self.outline = None
@@ -60,6 +79,8 @@ class Project:
         self.raised = []                    # Outlines at their own height
         self.keep_whole = []                # fractions (left, right, top, bottom) seams avoid
         self.holes = []                     # (x, y, radius) at working size
+        self.cuts = []                      # Cuts at working size
+        self.marks_outline = None           # the outline `keep_whole`, `holes` and `cuts` were placed in
         self.picture = self.preview = None
 
     @property
@@ -82,16 +103,41 @@ class Project:
                 vars(join).update(values)
         return restore
 
+    def edit_state(self):
+        """What the user set since the photos were aligned, for undo."""
+        return EditState(pickle.dumps([getattr(self, name) for name in EDITS]),
+                         tuple(getattr(self, name) for name in WORKED_OUT), self.picture)
+
+    def restore_edits(self, state):
+        vars(self).update(zip(EDITS, pickle.loads(state.edits)), picture=state.picture)
+        vars(self).update(zip(WORKED_OUT, state.worked_out))
+        if self.picture is not None:
+            self.develop()
+
     # ================================================================ photos
     def load(self, paths, report=silent):
         paths = [str(p) for p in find_photos(paths)]
-        if len(paths) < 2:
-            raise ValueError("Need at least two photos (JPG, PNG, TIFF, WebP, or a ZIP of those).")
+        if not paths:
+            raise ValueError("No photos there (JPG, PNG, TIFF, WebP, or a ZIP of those).")
         kept = dict(turns={path: turn for path, turn in self.turns.items() if path in paths},
                     kind=self.kind, export_options=self.export_options)
         frames = load_frames(paths, report, kept["turns"])
         self._reset()
         vars(self).update(kept, paths=paths, frames=frames, background=guess_background(frames))
+
+    def merge_focus(self, numbers, report=silent):
+        """Replace shots of one spot, each focused differently, by one that is sharp all over. The files stay."""
+        shots = [Path(self.paths[i]) for i in numbers]
+        merged = shots[0].parent / MERGED_FOLDER / f"{shots[0].stem}-merged.png"
+        for number in count(2):                 # an earlier one may be in use by a saved project
+            if not merged.exists():
+                break
+            merged = merged.with_name(f"{shots[0].stem}-merged-{number}.png")
+        save_picture(merged, merge_focus(shots, portion(report, 0, .7)))
+        self.turns[str(merged)] = self.turns.get(self.paths[numbers[0]], 0)
+        paths = [path for i, path in enumerate(self.paths) if i not in numbers[1:]]
+        paths[paths.index(self.paths[numbers[0]])] = str(merged)
+        self.load(paths, portion(report, .7, .3))
 
     def turn_photos(self, numbers, quarter_turns):
         """Turn single photos clockwise. Anything already aligned is void after this."""
@@ -158,6 +204,8 @@ class Project:
         else:
             joins = find_joins(frames, self.gpu, portion(report, .3, .5, note), partners=4)
         try:
+            if len(frames) == 1:
+                return frames, _only_photo(frames[0])
             to_root, used = choose_layout(frames, joins)
             return frames, solve_cameras(frames, joins, to_root, used, self.kind, portion(report, .8, .1, note), rough=True)
         except SOLVER_FAILED as error:
@@ -195,14 +243,19 @@ class Project:
 
     def solve(self, report=silent):
         """Choose a layout and work out the cameras. Needed again after a join was changed by hand."""
-        picks = [join.pick for join in self.joins]
-        to_root, used = choose_layout(self.frames, self.joins)
-        for join, pick in zip(self.joins, picks):
-            if join.pick != pick:
-                join.forget_points()
-        self.placed, self.cameras, self.join_quality = solve_cameras(
-            self.frames, self.joins, to_root, used, self.kind, report)
-        self.joins_in_use = used
+        if len(self.frames) == 1:
+            used = []
+            self.placed, self.cameras, self.join_quality = _only_photo(self.frames[0])
+        else:
+            picks = [join.pick for join in self.joins]
+            to_root, used = choose_layout(self.frames, self.joins)
+            for join, pick in zip(self.joins, picks):
+                if join.pick != pick:
+                    join.forget_points()
+            self.placed, self.cameras, self.join_quality = solve_cameras(
+                self.frames, self.joins, to_root, used, self.kind, report)
+        self.joins_in_use, self.alignment = used, object()
+        self.keep_whole, self.holes, self.cuts, self.marks_outline = [], [], [], None
         self.raised, self.picture = [], None
         self.placed_frames = [self.frames[i] for i in self.placed]
         self.draft = make_draft(self.placed_frames, self.cameras)
@@ -298,8 +351,7 @@ class Project:
 
     def turn_result(self, quarter_turns=1):
         """Turn the result clockwise."""
-        self.outline = self.outline.turned(-quarter_turns)
-        self.holes, self.keep_whole, self.picture = [], [], None
+        self.outline, self.picture = self.outline.turned(-quarter_turns), None
         if self.mode == "edges":
             self.snap_outline()
 
@@ -322,11 +374,13 @@ class Project:
         if not used or any(join.first_points is None for join in used):
             raise ValueError("This project was reopened, so matches are gone. Align again to change raised areas.")
         # The world moves a little when solved again, so remember everything by its place in the draft
-        before = [self.draft.to_pixels(corners) for corners in [self.outline.corners, *areas]]
+        marks = self.marks_outline or self.outline
+        before = [self.draft.to_pixels(corners) for corners in [marks.corners, self.outline.corners, *areas]]
         self.placed, self.cameras, self.join_quality = solve_flat(
             self.frames, dict.fromkeys(self.placed), used, [Outline(a) for a in areas], self.cameras, report)
         self.draft = make_draft(self.placed_frames, self.cameras)
-        corners, *areas = [self.draft.to_world(pixels) for pixels in before]
+        marks_corners, corners, *areas = [self.draft.to_world(pixels) for pixels in before]
+        self.marks_outline = replace(marks, corners=marks_corners)
         self._set_corners(corners, self._active_trim())
         self.snap_outline()
         self.raised = [self._raised_outline(area, height) for area, height in zip(areas, self.cameras.heights)]
@@ -346,6 +400,7 @@ class Project:
     def build(self, report=silent):
         """Plan the result and make the preview."""
         outline = self._outline_with_room() if self.mode == "shape" else self.outline
+        self._move_marks(outline)
         plan = RenderPlan(self.placed_frames, self.cameras, outline, self.raised, self.keep_whole, portion(report, 0, .85))
         picture = Picture(plan, self.gpu, natural=self.mode == "crop")
         if self.mode == "shape":
@@ -353,6 +408,26 @@ class Project:
         self.picture = picture
         self.develop()
         report(1.0, "Preview")
+
+    def _move_marks(self, outline):
+        """Keep holes, cuts and boxes on the same spot of the subject after the outline was changed."""
+        old, self.marks_outline = self.marks_outline or outline, outline
+        old_size, size = (np.array([round(side) for side in o.size]) for o in (old, outline))
+
+        def move(points):
+            return outline.fractions(old.world(*(np.array(points, float) / old_size).T)) * size
+
+        if not (self.holes or self.cuts or self.keep_whole) or np.allclose(move([[0, 0], old_size]), [[0, 0], old_size], atol=.01):
+            return
+        self.holes = [(*move([(x, y)])[0].tolist(), radius) for x, y, radius in self.holes]
+        self.cuts = [replace(cut, points=move(cut.points).tolist()) for cut in self.cuts]
+        boxes = []
+        for left, right, top, bottom in self.keep_whole:
+            corners = move(np.array([[left, top], [right, top], [right, bottom], [left, bottom]]) * old_size) / size
+            (left, top), (right, bottom) = np.clip([corners.min(0), corners.max(0)], 0, 1).tolist()
+            if left < right and top < bottom:
+                boxes.append((left, right, top, bottom))
+        self.keep_whole = boxes
 
     def _outline_with_room(self):
         """Room around the object, so that its whole shape is inside."""
@@ -362,8 +437,17 @@ class Project:
         return Outline(plain.world(np.array([-x, 1 + x, 1 + x, -x]), np.array([-y, -y, 1 + y, 1 + y])))
 
     def develop(self):
-        """Make the preview (RGBA) with the current colour settings and holes."""
-        self.preview = self.picture.preview(self.tone, self.holes)
+        """Make the preview (RGBA) with the current colour settings, holes and cuts."""
+        self.preview = self.picture.preview(self.tone, self.holes, self.cuts)
+
+    def add_cut(self, kind, keep, points):
+        """points: corners in the preview. Returns False if they enclose nothing."""
+        height, width = self.preview.shape[:2]
+        points = np.clip(np.array(points, float), 0, [width, height])
+        if cv2.contourArea(np.float32(points)) < SMALLEST_CUT:
+            return False
+        self.cuts = self.cuts + [Cut(kind, keep, points.tolist())]
+        return True
 
     def pick_neutral(self, x, y):
         """Use the colour around a preview pixel as grey."""
@@ -384,18 +468,31 @@ class Project:
     def result_size(self):
         """Full size in pixels, also before the picture is built."""
         if self.picture is not None:
-            return self.picture.full_size
+            left, top, right, bottom = self.picture.area(self.cuts)
+            return right - left, bottom - top
         scale = float(max(frame.shrink for frame in self.placed_frames))
         width, height = self.outline.size
         return int(round(round(width) * scale)), int(round(round(height) * scale))
 
     def export_files(self):
-        return planned_files(self.export_options, self.picture.full_size)
+        return planned_files(self.export_options, self.result_size())
+
+    def render(self, report=silent):
+        """The full-size result as RGBA."""
+        return self.picture.render_full(self.tone, self.holes, report, self.cuts)
 
     def export(self, report=silent):
         if not self.export_files():
             raise ValueError("Nothing to export: choose at least one size and one background.")
-        image = self.picture.render_full(self.tone, self.holes, portion(report, 0, .6))
+        image = self.render(portion(report, 0, .6))
         paths = write_files(image, self.export_options, portion(report, .6, .4))
         report(1.0, "Done")
         return paths
+
+
+def _only_photo(frame):
+    """Solution for a single photo, which is shown as it is."""
+    zero = np.zeros((1, 3))
+    cameras = FlatCameras(tilt=zero, turn=np.zeros(1), shift=np.array([[0.0, 0, 1]]), focal=np.array([frame.focal]),
+                          unit=frame.focal, bend=0.0, middle=frame.centre[None])
+    return Solution([0], cameras, {})
